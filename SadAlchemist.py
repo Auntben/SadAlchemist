@@ -1,23 +1,24 @@
+import difflib
 import os
 import re
 import shutil
 import subprocess
 import sys
 
-from PyQt6.QtCore import Qt, QSize, QProcess, QSettings, QUrl, QRegularExpression, QLocale
+from PyQt6.QtCore import Qt, QSize, QProcess, QSettings, QUrl, QRegularExpression, QLocale, QTimer
 from PyQt6.QtGui import (
-    QIcon, QFont, QColor, QPixmap, QPainter, QDesktopServices, QKeySequence,
+    QBrush, QIcon, QFont, QColor, QPixmap, QPainter, QDesktopServices, QKeySequence,
     QShortcut, QRegularExpressionValidator, QDoubleValidator, QValidator
 )
 from PyQt6.QtWidgets import (
     QApplication, QWidget, QVBoxLayout, QHBoxLayout, QFormLayout, QGroupBox,
     QPushButton, QFileDialog, QLabel, QLineEdit, QMessageBox, QComboBox,
     QTreeWidget, QTreeWidgetItem, QPlainTextEdit, QInputDialog, QProgressBar,
-    QCheckBox, QHeaderView, QSpinBox
+    QCheckBox, QHeaderView, QSpinBox, QDialog, QDialogButtonBox, QGridLayout, QScrollArea
 )
 
 APP_NAME = "SadAlchemist"
-APP_VERSION = "26.1"
+APP_VERSION = "26.2"
 
 IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff', '.exr')
 AUDIO_EXTS = ('.wav', '.mp3', '.aac', '.flac', '.m4a', '.ogg',
@@ -59,7 +60,11 @@ NTSC_RATES = {"23.976": "24000/1001", "29.97": "30000/1001",
 HWACCEL_CHOICES = ["Auto-detect", "NVIDIA (h264_nvenc)", "CPU (libx264)"]
 
 # Tree columns
-COL_REMOVE, COL_FOLDER, COL_FRAMES, COL_TAKE, COL_AUDIO, COL_OUTPUT, COL_STATUS = range(7)
+COL_REMOVE, COL_FOLDER, COL_FRAMES, COL_TAKE, COL_VERSION, COL_AUDIO, COL_OUTPUT, COL_STATUS = range(8)
+
+# Extra entries in the audio dropdowns, alongside real file paths
+AUDIO_BROWSE = "<browse>"
+AUDIO_DISCARD = "<discard>"
 
 SEQ_RE = re.compile(r"^(.*?)(\d+)(\.[^.]+)$")
 
@@ -172,29 +177,361 @@ def clean_name_part(text):
     return text.strip().strip("_-. ")
 
 
-class TakeSpinBox(QSpinBox):
-    """ Shows take numbers as tk01, tk02... and accepts typing "3" or "tk3" """
+def normalize_name(text):
+    """ Lowercase, with spaces, dashes and dots treated the same as underscores """
+    return re.sub(r"[\s\-._]+", "_", text.lower()).strip("_")
 
-    def __init__(self, parent=None):
+
+def strip_render_tags(name):
+    """ Cut a normalized name at the _tkNN / _final_vN this app adds, leaving prefix + folder name """
+    match = re.match(r"(.+)_(?:tk\d+|final_v\d+)(?:_|$)", name)
+    return match.group(1) if match else name
+
+
+def contains_name(needle, haystack):
+    """ True if needle appears as whole words, so shot_010 is not found in shot_0100 """
+    return bool(needle) and f"_{needle}_" in f"_{haystack}_"
+
+
+def natural_key(text):
+    """ Sort tk2 before tk10 """
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.findall(r"\d+|\D+", text.lower())]
+
+
+EPISODE_LABELS = {"e", "ep", "eps", "episode"}
+SEQUENCE_LABELS = {"sq": "sq", "seq": "sq", "sequence": "sq", "act": "act"}
+SCENE_LABELS = {"sc", "scn", "scene", "sh", "sht", "shot"}
+# Finds where one labelled number runs into the next, as in sq01sc004
+JOINED_RE = re.compile(r"(\d[a-z]?)(?=(?:e|ep|episode|sq|seq|act|sc|scn|scene|sh|shot)\d)")
+
+
+def parse_shot(name):
+    """ Read project, episode, sequence/act and scene from a name.
+
+    IFS_102_ACT3D_SC009 and if_stanley_could_talk_episode_02_act_3d_sc009_comp_v15 give the same
+    sequence and scene, and matching episodes. Numbers are (number, letter), so padding is ignored.
+    Returns None if the name has no scene number.
+    """
+    name = normalize_name(name)
+    name = re.sub(r"(?<!\d)(?:20\d{6}(?:_\d{6})?|20\d\d_\d\d_\d\d)(?!\d)", "", name)  # dates
+    name = re.split(r"_(?:v|tk|final_v)_?\d+", name)[0]
+    tokens = [t for t in JOINED_RE.sub(r"\1_", name).split("_") if t]
+
+    fields, words = [], []  # words: [(token index, text)]
+    for i, token in enumerate(tokens):
+        match = re.fullmatch(r"([a-z]*)(\d+)([a-z]?)", token)
+        if not match:
+            words.append((i, token))
+            continue
+        label, number, letter = match.groups()
+        if not label and i and tokens[i - 1].isalpha():
+            label = tokens[i - 1]
+        elif label:
+            words.append((i, label))
+        fields.append({"pos": i, "label": label, "value": (int(number), letter)})
+    known = EPISODE_LABELS | SCENE_LABELS | set(SEQUENCE_LABELS)
+
+    scene = next((f for f in fields if f["label"] in SCENE_LABELS), None)
+    sequence = next((f for f in fields if f["label"] in SEQUENCE_LABELS
+                     and (scene is None or f["pos"] < scene["pos"])), None)
+    episode = next((f for f in fields if f["label"] in EPISODE_LABELS), None)
+    if scene is None and sequence:
+        # SQ01_004: an unlabelled number right after the sequence is the scene
+        scene = next((f for f in fields if f["pos"] == sequence["pos"] + 1), None)
+    elif scene is None and not episode:
+        # No labels at all, as in HB_102_001_004: read the longest run of numbers from the right
+        runs = []
+        for field in fields:
+            if runs and runs[-1][-1]["pos"] == field["pos"] - 1:
+                runs[-1].append(field)
+            else:
+                runs.append([field])
+        if runs:
+            run = max(runs, key=len)
+            scene = run[-1]
+            sequence = run[-2] if len(run) > 1 else None
+    elif scene is None:
+        rest = [f for f in fields if f["pos"] > episode["pos"] and f["label"] not in known]
+        if len(rest) == 2:
+            sequence, scene = rest
+    if scene is None:
+        return None
+
+    first = sequence or scene
+    if sequence is None or episode is None:
+        before = [f for f in fields if f["pos"] < first["pos"] and f["label"] not in known]
+        if episode is None and before:
+            episode = before[-1]
+    episode_number = episode["value"][0] if episode else None
+    if episode:
+        season = next((f for f in fields if f["label"] == "s" and f["pos"] == episode["pos"] - 1), None)
+        if season and episode_number < 100:
+            episode_number += season["value"][0] * 100  # s01e02 is 102
+        first = min(first, episode, key=lambda f: f["pos"])
+    project = [word for i, word in words if i <= first["pos"] and word not in known]
+    return {
+        "project": project,
+        "episode": episode_number,
+        "sequence": sequence["value"] if sequence else None,
+        "sequence_kind": SEQUENCE_LABELS.get(sequence["label"]) if sequence else None,
+        "scene": scene["value"],
+    }
+
+
+def same_project(a, b):
+    """ True if two lists of project words could be the same project, e.g. HB and The House Band """
+    short, long = sorted((a, b), key=lambda words: len("".join(words)))
+    short_text, long_text = "".join(short), "".join(long)
+    if short_text in long_text:
+        return True  # also when a name has no project part
+    for i, word in enumerate(long):
+        # An abbreviation: its letters appear in order, starting at the start of a word
+        letters = iter("".join(long[i:]))
+        if word[0] == short_text[0] and all(c in letters for c in short_text):
+            return True
+    return False
+
+
+def shot_score(a, b):
+    """ How well two parsed names agree. None if they are different shots; higher is better. """
+    if not a or not b or a["scene"] != b["scene"]:
+        return None
+    if a["sequence"] and b["sequence"] and a["sequence"] != b["sequence"]:
+        return None
+    episode = 0
+    if a["episode"] is not None and b["episode"] is not None:
+        low, high = sorted((a["episode"], b["episode"]))
+        if low == high:
+            episode = 2
+        elif low < 100 <= high and high % 100 == low:
+            episode = 1  # episode_02 and 102
+        else:
+            return None
+    project = same_project(a["project"], b["project"])
+    if not project:
+        # A differently named project is only trusted when everything else agrees
+        if episode != 2 or not a["sequence"] or a["sequence"] != b["sequence"] \
+                or a["sequence_kind"] != b["sequence_kind"]:
+            return None
+    return int(project), episode, int(bool(a["sequence"] and b["sequence"]))
+
+
+def match_audio(audio_paths, folder_paths, available, prefix=""):
+    """ Match audio files to image sequence folders by name.
+
+    Only folders in `available` can be assigned, but all of them are compared, so a file whose real
+    folder is already taken doesn't fall through to a worse match.
+    Returns ({audio: folder}, {unresolved audio: suggested folder or None}).
+    """
+    folders = {f: normalize_name(os.path.basename(f)) for f in folder_paths}
+    prefix = normalize_name(prefix)
+    folder_shots = {f: parse_shot(name) for f, name in folders.items()}
+    shots = {}
+    stripped_names = {}
+    claims = {}  # folder -> [(rank, audio)]
+    for audio in audio_paths:
+        raw = normalize_name(os.path.splitext(os.path.basename(audio))[0])
+        stripped = strip_render_tags(raw)
+        if prefix and stripped.startswith(prefix + "_"):
+            stripped = stripped[len(prefix) + 1:]
+        stripped_names[audio] = stripped
+        shots[audio] = parse_shot(raw)
+        scores = {f: shot_score(shots[audio], shot) for f, shot in folder_shots.items()}
+        best_score = max((score for score in scores.values() if score), default=None)
+
+        # Best kind of match first
+        tiers = (
+            [f for f, name in folders.items() if name == raw],
+            [f for f, name in folders.items() if name == stripped],
+            [f for f, name in folders.items() if contains_name(name, raw)],
+            [f for f, score in scores.items() if score and score == best_score],
+            [f for f, name in folders.items() if len(stripped) >= 3 and contains_name(stripped, name)],
+        )
+        for rank, hits in enumerate(tiers):
+            if not hits:
+                continue
+            if rank == 2:
+                # The most specific folder name wins
+                longest = max(len(folders[f]) for f in hits)
+                hits = [f for f in hits if len(folders[f]) == longest]
+            if len(hits) == 1:
+                claims.setdefault(hits[0], []).append((rank, audio))
+            break
+
+    mapping, suggestions = {}, {}
+    for folder, claimants in claims.items():
+        if folder not in available:
+            continue
+        best = min(rank for rank, _ in claimants)
+        winners = [audio for rank, audio in claimants if rank == best]
+        if len(winners) == 1:
+            mapping[winners[0]] = folder
+        else:
+            # e.g. several takes of one shot: the user decides, with the highest take suggested
+            suggestions[max(winners, key=lambda a: natural_key(os.path.basename(a)))] = folder
+
+    free = [f for f in folder_paths
+            if f in available and f not in mapping.values() and f not in suggestions.values()]
+    claimed = {audio for claimants in claims.values() for _, audio in claimants}
+    unresolved = {}
+    for audio in audio_paths:
+        if audio in mapping:
+            continue
+        suggestion = suggestions.get(audio)
+        if suggestion is None and audio not in claimed:
+            name, shot = stripped_names[audio], shots[audio]
+            # Same sequence and scene but another episode or project: likely a typo, so only suggest it
+            near = [f for f in free if shot and folder_shots[f] and shot["sequence"]
+                    and all(shot[k] == folder_shots[f][k] for k in ("sequence", "sequence_kind", "scene"))]
+            if len(near) == 1:
+                unresolved[audio] = near[0]
+                free.remove(near[0])
+                continue
+            numbers = [int(n) for n in re.findall(r"\d+", name)]
+            scored = [(difflib.SequenceMatcher(None, name, folders[f]).ratio(), f) for f in free
+                      # Different numbers means a different shot, however similar the rest is
+                      if [int(n) for n in re.findall(r"\d+", folders[f])] == numbers]
+            scored = [entry for entry in scored if entry[0] >= 0.6]
+            if scored:
+                suggestion = max(scored)[1]
+                free.remove(suggestion)
+        unresolved[audio] = suggestion
+    return mapping, unresolved
+
+
+def display_names(paths):
+    """ {path: file name}, with the parent folder added where names repeat """
+    names = [os.path.basename(p).lower() for p in paths]
+    result = {}
+    for path, name in zip(paths, names):
+        label = os.path.basename(path)
+        if names.count(name) > 1:
+            label += f"  ({os.path.basename(os.path.dirname(path))})"
+        result[path] = label
+    return result
+
+
+class NumberSpinBox(QSpinBox):
+    """ Shows numbers as tk01 or v3 and accepts typing them with or without the letters """
+
+    def __init__(self, tag, digits, maximum, parent=None):
         super().__init__(parent)
-        self.setRange(1, 999)
-        self.setPrefix("tk")
+        self.tag = tag
+        self.digits = digits
+        self.setRange(1, maximum)
+        self.setPrefix(tag)
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
     def textFromValue(self, value):
-        return f"{value:02d}"
+        return f"{value:0{self.digits}d}"
 
     def valueFromText(self, text):
         digits = re.sub(r"\D", "", text)
         return int(digits) if digits else self.value()
 
     def validate(self, text, pos):
-        stripped = re.sub(r"^tk", "", text, flags=re.IGNORECASE)
+        stripped = re.sub(rf"^{self.tag}", "", text, flags=re.IGNORECASE)
         if stripped == "":
             return QValidator.State.Intermediate, text, pos
-        if stripped.isdigit() and 1 <= int(stripped) <= 999:
-            return QValidator.State.Acceptable, text, pos
+        if stripped.isdigit() and int(stripped) <= self.maximum():
+            # A leading 0 is fine while typing "05"
+            state = QValidator.State.Acceptable if int(stripped) >= 1 else QValidator.State.Intermediate
+            return state, text, pos
         return QValidator.State.Invalid, text, pos
+
+    def wheelEvent(self, event):
+        # Scrolling the queue must not change values under the cursor
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class RowComboBox(QComboBox):
+    """ Combo box for use inside a scrolling list """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+        self.setMinimumContentsLength(8)
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+    def showPopup(self):
+        # Long file names would otherwise be cut off at the column width
+        self.view().setMinimumWidth(min(self.view().sizeHintForColumn(0) + 30, 700))
+        super().showPopup()
+
+
+class AudioMapDialog(QDialog):
+    """ Lets the user pick a folder for each audio source that couldn't be mapped automatically """
+
+    def __init__(self, suggestions, folders, current_audio, parent=None):
+        """ suggestions: {audio: folder or None}; folders: paths; current_audio: {folder: audio} """
+        super().__init__(parent)
+        self.setWindowTitle("Map Audio Sources")
+        self.resize(720, min(180 + 34 * len(suggestions), 600))
+        self.combos = {}
+
+        layout = QVBoxLayout(self)
+        intro = QLabel("These audio sources aren't mapped to an image sequence. Choose a folder for each one. "
+                       "Anything left unassigned stays available in the queue's Audio Source dropdowns.")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        grid_widget = QWidget()
+        grid = QGridLayout(grid_widget)
+        grid.setColumnStretch(0, 1)
+        grid.setColumnStretch(1, 1)
+        folder_labels = display_names(folders)
+        audio_labels = display_names(list(suggestions))
+        for row, (audio, suggested) in enumerate(suggestions.items()):
+            label = QLabel(audio_labels[audio])
+            label.setToolTip(audio)
+            grid.addWidget(label, row, 0)
+            combo = RowComboBox()
+            combo.addItem("Leave unassigned", None)
+            for folder in folders:
+                text = folder_labels[folder]
+                if current_audio.get(folder):
+                    text += f"  - replaces {os.path.basename(current_audio[folder])}"
+                combo.addItem(text, folder)
+            combo.addItem("Remove this audio source", AUDIO_DISCARD)
+            if suggested:
+                combo.setCurrentIndex(max(combo.findData(suggested), 0))
+            combo.currentIndexChanged.connect(self._check_duplicates)
+            grid.addWidget(combo, row, 1)
+            self.combos[audio] = combo
+        grid.setRowStretch(len(suggestions), 1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setWidget(grid_widget)
+        layout.addWidget(scroll, stretch=1)
+
+        self.error_label = QLabel()
+        self.error_label.setStyleSheet("color: red;")
+        layout.addWidget(self.error_label)
+        self.buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        layout.addWidget(self.buttons)
+        self._check_duplicates()
+
+    def choices(self):
+        return {audio: combo.currentData() for audio, combo in self.combos.items()}
+
+    def _check_duplicates(self, *_):
+        chosen = [c for c in self.choices().values() if c and c != AUDIO_DISCARD]
+        repeated = sorted({os.path.basename(c) for c in chosen if chosen.count(c) > 1})
+        self.error_label.setText(
+            f"More than one audio source is mapped to: {', '.join(repeated)}" if repeated else "")
+        self.buttons.button(QDialogButtonBox.StandardButton.Ok).setEnabled(not repeated)
 
 
 def x_icon():
@@ -227,7 +564,7 @@ class FFmpegGUI(QWidget):
     def __init__(self):
         super().__init__()
         self.setWindowIcon(QIcon(resource_path("SadAlchemist.ico")))
-        self.resize(950, 860)
+        self.resize(1050, 860)
         self.setWindowTitle(f"{APP_NAME} v{APP_VERSION}")
         self.settings = QSettings("Sadfish", APP_NAME)
 
@@ -237,6 +574,7 @@ class FFmpegGUI(QWidget):
         self.cancel_requested = False
         self.batch_results = {"done": 0, "failed": 0}
         self.seq_info = {}  # normalized folder path -> scan_sequence info
+        self.audio_sources = []  # every audio file added so far, mapped to a row or not
         self._read_buffer = ""
 
         self.layout = QVBoxLayout()
@@ -264,16 +602,16 @@ class FFmpegGUI(QWidget):
         queue_group.setLayout(queue_layout)
 
         self.queue_hint = QLabel(
-            "Drag & drop image sequence folders anywhere on this window, or use Add Folder. "
-            "Delete removes selected rows.")
+            "Drag & drop image sequence folders and audio sources anywhere on this window. Audio is mapped to "
+            "folders by name; use the Audio Source dropdown to change it. Delete removes selected rows.")
         self.queue_hint.setWordWrap(True)
         self.queue_hint.setStyleSheet("color: gray;")
         queue_layout.addWidget(self.queue_hint)
 
         self.input_tree = QTreeWidget()
-        self.input_tree.setColumnCount(7)
+        self.input_tree.setColumnCount(8)
         self.input_tree.setHeaderLabels(
-            ["", "IMG SQ Folder", "Frames", "Take #", "Audio Source (optional)", "Output Filename", "Status"])
+            ["", "IMG SQ Folder", "Frames", "Take #", "Version", "Audio Source (optional)", "Output Filename", "Status"])
         self.input_tree.setRootIsDecorated(False)
         self.input_tree.setSelectionMode(QTreeWidget.SelectionMode.ExtendedSelection)
         self.input_tree.setEditTriggers(QTreeWidget.EditTrigger.NoEditTriggers)
@@ -284,7 +622,8 @@ class FFmpegGUI(QWidget):
         self.input_tree.setColumnWidth(COL_FOLDER, 170)
         self.input_tree.setColumnWidth(COL_FRAMES, 110)
         self.input_tree.setColumnWidth(COL_TAKE, 80)
-        self.input_tree.setColumnWidth(COL_AUDIO, 170)
+        self.input_tree.setColumnWidth(COL_VERSION, 110)
+        self.input_tree.setColumnWidth(COL_AUDIO, 230)
         self.input_tree.setColumnWidth(COL_OUTPUT, 230)
         self.input_tree.header().setStretchLastSection(True)
         self.input_tree.header().setSectionResizeMode(COL_REMOVE, QHeaderView.ResizeMode.Fixed)
@@ -299,6 +638,13 @@ class FFmpegGUI(QWidget):
         self.add_folder_btn = QPushButton("Add Folder...")
         self.add_folder_btn.clicked.connect(self.browse_input_folder)
         queue_buttons.addWidget(self.add_folder_btn)
+        self.add_audio_btn = QPushButton("Add Audio...")
+        self.add_audio_btn.clicked.connect(self.browse_audio_files)
+        queue_buttons.addWidget(self.add_audio_btn)
+        self.map_audio_btn = QPushButton()
+        self.map_audio_btn.setToolTip("Choose folders for audio sources that aren't used by any row")
+        self.map_audio_btn.clicked.connect(lambda: self.show_map_dialog())
+        queue_buttons.addWidget(self.map_audio_btn)
         self.clear_queue_btn = QPushButton("Clear Queue")
         self.clear_queue_btn.clicked.connect(self.clear_queue)
         queue_buttons.addWidget(self.clear_queue_btn)
@@ -311,7 +657,7 @@ class FFmpegGUI(QWidget):
         naming_layout = QFormLayout()
         naming_group.setLayout(naming_layout)
 
-        self.final_check = QCheckBox("Final render  (names files Folder_Final_vN, version auto-increments)")
+        self.final_check = QCheckBox("Final render  (names files Folder_Final_vN; the version is automatic unless you change it)")
         naming_layout.addRow(self.final_check)
 
         self.task_input = QLineEdit()
@@ -441,6 +787,7 @@ class FFmpegGUI(QWidget):
         self.final_check.toggled.connect(self._on_final_toggled)
         self._on_preset_changed()
         self._on_final_toggled(self.final_check.isChecked())
+        self._refresh_audio_widgets()
 
     # ---------- Settings ----------
 
@@ -480,20 +827,61 @@ class FFmpegGUI(QWidget):
         event.acceptProposedAction()
 
     def dropEvent(self, event):
-        for url in event.mimeData().urls():
-            path = url.toLocalFile()
-            if os.path.isfile(path) and path.lower().endswith(IMAGE_EXTS):
-                # Dropping a frame adds the folder it lives in
-                path = os.path.dirname(path)
+        paths = [url.toLocalFile() for url in event.mimeData().urls()]
+        event.acceptProposedAction()
+        # Let the drop finish first: a dialog opened from here would freeze the file manager
+        QTimer.singleShot(0, lambda: self.handle_paths(paths))
+
+    def handle_paths(self, paths):
+        """ Add any mix of image sequence folders, frames and audio/video files, then map the audio """
+        if self.is_rendering():
+            return
+        folders, audio, ignored = [], [], []
+        for path in paths:
             if os.path.isdir(path):
-                self.add_folder(path)
-        event.accept()
+                folders.append(path)
+            elif os.path.isfile(path) and path.lower().endswith(IMAGE_EXTS):
+                # Dropping a frame adds the folder it lives in
+                folders.append(os.path.dirname(path))
+            elif os.path.isfile(path) and path.lower().endswith(AUDIO_EXTS):
+                audio.append(path)
+            else:
+                ignored.append(os.path.basename(path))
+
+        # Folders first, so audio dropped together with them has something to map to
+        if folders:
+            self.add_folders(dict.fromkeys(folders))
+        if audio:
+            self.add_audio_files(audio)
+        if ignored:
+            self.status_label.setText(f"Ignored unsupported files: {', '.join(ignored)}")
 
     def browse_input_folder(self):
         options = QFileDialog.Option.DontUseNativeDialog
         folder = QFileDialog.getExistingDirectory(self, "Select Image Sequence Folder", options=options)
         if folder:
-            self.add_folder(folder)
+            self.add_folders([folder])
+
+    def browse_audio_files(self):
+        options = QFileDialog.Option.DontUseNativeDialog
+        files, _ = QFileDialog.getOpenFileNames(
+            self, "Select Audio/Video Files", self._audio_start_dir(), self._audio_filter(), options=options)
+        if files:
+            self.add_audio_files(files)
+
+    def add_folders(self, paths):
+        """ Add folders, then give the new rows any audio that was added earlier and is still unassigned """
+        before = {self._folder_of(item) for item in self._queue_items()}
+        for path in paths:
+            self.add_folder(path)
+        new = {self._folder_of(item) for item in self._queue_items()} - before
+        # Only once all folders are in, so each source is compared with every candidate
+        waiting = self._unassigned_audio()
+        if new and waiting:
+            mapped, _ = self._auto_map(waiting, only_folders=new)
+            self.status_label.setText(f"Mapped {mapped} of {len(waiting)} waiting audio source(s) automatically.")
+        self._refresh_audio_widgets()
+        self.update_all_previews()
 
     def add_folder(self, path):
         if self.is_rendering():
@@ -510,10 +898,11 @@ class FFmpegGUI(QWidget):
         self.seq_info[key] = info
 
         self.input_tree.blockSignals(True)
-        item = QTreeWidgetItem(["", os.path.basename(path), "", "", "", "", ""])
+        item = QTreeWidgetItem(["", os.path.basename(path), "", "", "", "", "", ""])
         item.setToolTip(COL_FOLDER, path)
         item.setData(COL_FOLDER, Qt.ItemDataRole.UserRole, path)
         item.setData(COL_TAKE, Qt.ItemDataRole.UserRole, "tk01")
+        item.setData(COL_VERSION, Qt.ItemDataRole.UserRole, None)  # None = automatic version
         item.setData(COL_AUDIO, Qt.ItemDataRole.UserRole, None)
         if info:
             item.setText(COL_FRAMES, f"{info['start']}-{info['end']} ({info['count']})")
@@ -525,9 +914,9 @@ class FFmpegGUI(QWidget):
 
         self._set_remove_button(item)
         self._set_take_spinbox(item)
-        self._set_audio_button(item)
+        self._set_version_spinbox(item)
+        self._set_audio_combo(item)
         self._reset_status(item)
-        self.update_all_previews()
 
     # ---------- Row widgets ----------
 
@@ -543,84 +932,194 @@ class FFmpegGUI(QWidget):
 
     def _set_take_spinbox(self, item):
         # A real widget instead of inline editing, which drew the editor over the old text
-        spin = TakeSpinBox()
+        spin = NumberSpinBox("tk", 2, 999)
         spin.setFixedHeight(22)
         spin.setToolTip("Take number")
         spin.valueChanged.connect(lambda value: self._on_take_changed(item, value))
         self.input_tree.setItemWidget(item, COL_TAKE, spin)
 
-    def _set_audio_button(self, item):
-        btn = QPushButton("Add Audio")
-        btn.setFixedSize(QSize(90, 22))
-        btn.clicked.connect(lambda: self._browse_audio(item))
-        self.input_tree.setItemWidget(item, COL_AUDIO, btn)
-
-    def _set_remove_audio_button(self, item, filename, has_audio):
+    def _set_version_spinbox(self, item):
         widget = QWidget()
-        layout = QHBoxLayout()
+        layout = QHBoxLayout(widget)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
-        label = QLabel(filename if has_audio else f"{filename} (no audio stream)")
-        label.setStyleSheet("color: green;" if has_audio else "color: red;")
-        label.setToolTip(item.toolTip(COL_AUDIO))
-        layout.addWidget(label)
-        btn = QPushButton()
-        btn.setFixedSize(QSize(22, 22))
-        btn.setStyleSheet("QPushButton { border: none; background: transparent; }")
-        btn.setIcon(x_icon())
-        btn.setIconSize(QSize(16, 16))
-        btn.setToolTip("Remove audio")
-        btn.clicked.connect(lambda: self._remove_audio(item))
-        layout.addWidget(btn)
-        layout.addStretch()
-        widget.setLayout(layout)
-        self.input_tree.setItemWidget(item, COL_AUDIO, widget)
+        layout.setSpacing(2)
+        spin = NumberSpinBox("v", 1, 9999)
+        spin.setFixedHeight(22)
+        spin.valueChanged.connect(lambda value: self._set_version(item, value))
+        layout.addWidget(spin, stretch=1)
+        auto_btn = QPushButton("Auto")
+        auto_btn.setFixedSize(QSize(40, 22))
+        auto_btn.setToolTip("Go back to the automatic version number")
+        auto_btn.clicked.connect(lambda: self._set_version(item, None))
+        layout.addWidget(auto_btn)
+        widget.spin = spin
+        widget.auto_btn = auto_btn
+        self.input_tree.setItemWidget(item, COL_VERSION, widget)
+
+    def _set_audio_combo(self, item):
+        combo = RowComboBox()
+        combo.setFixedHeight(22)
+        # "activated" only fires for the user's own choices, not when the list is refilled
+        combo.activated.connect(lambda _: self._on_audio_chosen(item))
+        self.input_tree.setItemWidget(item, COL_AUDIO, combo)
 
     def _set_row_widgets_enabled(self, enabled):
         for i in range(self.input_tree.topLevelItemCount()):
             item = self.input_tree.topLevelItem(i)
-            for col in (COL_REMOVE, COL_TAKE, COL_AUDIO):
+            for col in (COL_REMOVE, COL_TAKE, COL_VERSION, COL_AUDIO):
                 widget = self.input_tree.itemWidget(item, col)
                 if widget:
                     widget.setEnabled(enabled)
 
-    def _browse_audio(self, item):
+    # ---------- Audio sources ----------
+
+    def _audio_filter(self):
+        return f"Audio/Video Files ({' '.join(f'*{e}' for e in AUDIO_EXTS)})"
+
+    def _audio_start_dir(self, item=None):
+        if item is None and self.input_tree.topLevelItemCount():
+            item = self.input_tree.topLevelItem(0)
+        return os.path.dirname(self._folder_of(item)) if item else ""
+
+    def _folder_of(self, item):
+        return item.data(COL_FOLDER, Qt.ItemDataRole.UserRole)
+
+    def _audio_of(self, item):
+        return item.data(COL_AUDIO, Qt.ItemDataRole.UserRole)
+
+    def _unassigned_audio(self):
+        used = {self._audio_of(item) for item in self._queue_items()}
+        return [audio for audio in self.audio_sources if audio not in used]
+
+    def _register_audio(self, files):
+        """ Add files to the list of sources. Returns the usable ones; warns once about the rest. """
+        known = {norm_path(path): path for path in self.audio_sources}
+        usable, silent = [], []
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            for file in files:
+                file = os.path.normpath(file)
+                key = norm_path(file)
+                if key not in known:
+                    if not self._audio_file_has_audio(file):
+                        silent.append(os.path.basename(file))
+                        continue
+                    known[key] = file
+                    self.audio_sources.append(file)
+                if known[key] not in usable:
+                    usable.append(known[key])
+        finally:
+            QApplication.restoreOverrideCursor()
+        if silent:
+            QMessageBox.warning(self, "No audio found",
+                                "These files have no audio stream and were not added:\n\n" + "\n".join(silent))
+        return usable
+
+    def add_audio_files(self, files):
+        """ Add audio sources and map them to folders by name, asking about the ones that don't match """
         if self.is_rendering():
             return
-        image_folder = item.data(COL_FOLDER, Qt.ItemDataRole.UserRole)
-        start_dir = os.path.dirname(image_folder) if image_folder else ""
-        options = QFileDialog.Option.DontUseNativeDialog
-        exts = " ".join(f"*{e}" for e in AUDIO_EXTS)
-        file, _ = QFileDialog.getOpenFileName(
-            self, "Select Audio/Video File", start_dir, f"Audio/Video Files ({exts})", options=options)
-        if not file:
+        added = self._register_audio(files)
+        unassigned = self._unassigned_audio()
+        added = [audio for audio in added if audio in unassigned]
+        mapped, unresolved = self._auto_map(added)
+        self._refresh_audio_widgets()
+        self.update_all_previews()
+        if not added:
             return
-        has_audio = self._audio_file_has_audio(file)
-        item.setData(COL_AUDIO, Qt.ItemDataRole.UserRole, file if has_audio else None)
-        item.setToolTip(COL_AUDIO, file)
-        filename = os.path.basename(file)
+        if not self._queue_items():
+            self.status_label.setText(
+                f"{len(added)} audio source(s) added. They will be mapped when you add matching folders.")
+            return
+        self.status_label.setText(f"Mapped {mapped} of {len(added)} audio source(s) automatically.")
+        if unresolved:
+            self.show_map_dialog(unresolved)
 
-        # Auto-increase the take number from the audio source name (e.g. a previous take's render)
-        take_match = re.search(r'tk(\d+)', filename, re.IGNORECASE)
-        take_number = None
-        if take_match:
-            take_number = f"tk{int(take_match.group(1)) + 1:02d}"
-        elif not self.final_check.isChecked():
-            text, ok = QInputDialog.getText(self, "Take Number", "Enter take number (digits only, e.g., 1):")
-            if ok and text.strip().isdigit():
-                take_number = f"tk{int(text):02d}"
-        if take_number:
-            self._set_take(item, take_number)
+    def _auto_map(self, audio_paths, only_folders=None):
+        """ Map audio to rows that have none yet. Returns (number mapped, {unresolved audio: suggestion}). """
+        items = {self._folder_of(item): item for item in self._queue_items()}
+        available = {folder for folder, item in items.items()
+                     if not self._audio_of(item) and (only_folders is None or folder in only_folders)}
+        mapping, unresolved = match_audio(audio_paths, list(items), available, self.prefix_input.text())
+        for audio, folder in mapping.items():
+            self._assign_audio(items[folder], audio)
+        return len(mapping), unresolved
 
-        self._set_remove_audio_button(item, filename, has_audio)
+    def show_map_dialog(self, suggestions=None):
+        """ Manual mapping for the given sources, or for every source no row is using """
+        if self.is_rendering():
+            return
+        items = {self._folder_of(item): item for item in self._queue_items()}
+        current = {folder: self._audio_of(item) for folder, item in items.items()}
+        if suggestions is None:
+            unassigned = self._unassigned_audio()
+            available = {folder for folder, audio in current.items() if not audio}
+            mapping, unresolved = match_audio(unassigned, list(items), available, self.prefix_input.text())
+            suggestions = {audio: mapping.get(audio) or unresolved.get(audio) for audio in unassigned}
+        if not suggestions:
+            return
+        dialog = AudioMapDialog(suggestions, list(items), current, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        for audio, choice in dialog.choices().items():
+            if choice == AUDIO_DISCARD:
+                self.audio_sources.remove(audio)
+            elif choice:
+                self._assign_audio(items[choice], audio)
+        self._refresh_audio_widgets()
         self.update_all_previews()
 
-    def _remove_audio(self, item):
-        if self.is_rendering():
+    def _assign_audio(self, item, audio):
+        """ Set a row's audio source (None for no audio). Callers refresh the widgets afterwards. """
+        item.setData(COL_AUDIO, Qt.ItemDataRole.UserRole, audio)
+        # Auto-increase the take number from the audio source name (e.g. a previous take's render)
+        take_match = re.search(r'tk(\d+)', os.path.basename(audio), re.IGNORECASE) if audio else None
+        if take_match:
+            self._set_take(item, f"tk{min(int(take_match.group(1)) + 1, 999):02d}")
+
+    def _on_audio_chosen(self, item):
+        choice = self.input_tree.itemWidget(item, COL_AUDIO).currentData()
+        if choice == AUDIO_BROWSE:
+            self._browse_audio(item)
+        elif choice != self._audio_of(item):
+            self._assign_audio(item, choice)
+        self._refresh_audio_widgets()
+        self.update_all_previews()
+
+    def _browse_audio(self, item):
+        options = QFileDialog.Option.DontUseNativeDialog
+        file, _ = QFileDialog.getOpenFileName(
+            self, "Select Audio/Video File", self._audio_start_dir(item), self._audio_filter(), options=options)
+        usable = self._register_audio([file]) if file else []
+        if not usable:
             return
-        item.setData(COL_AUDIO, Qt.ItemDataRole.UserRole, None)
-        item.setToolTip(COL_AUDIO, "")
-        self._set_audio_button(item)
+        self._assign_audio(item, usable[0])
+        if not self.final_check.isChecked() and not re.search(r'tk\d+', os.path.basename(file), re.IGNORECASE):
+            text, ok = QInputDialog.getText(self, "Take Number", "Enter take number (digits only, e.g., 1):")
+            if ok and text.strip().isdigit():
+                self._set_take(item, f"tk{min(max(int(text), 1), 999):02d}")
+
+    def _refresh_audio_widgets(self):
+        """ Refill every row's dropdown and the unassigned counter """
+        labels = display_names(self.audio_sources)
+        for item in self._queue_items():
+            combo = self.input_tree.itemWidget(item, COL_AUDIO)
+            audio = self._audio_of(item)
+            combo.clear()
+            combo.addItem("No audio", None)
+            for path in self.audio_sources:
+                combo.addItem(labels[path], path)
+                combo.setItemData(combo.count() - 1, path, Qt.ItemDataRole.ToolTipRole)
+            combo.insertSeparator(combo.count())
+            combo.addItem("Browse...", AUDIO_BROWSE)
+            combo.setCurrentIndex(self.audio_sources.index(audio) + 1 if audio else 0)
+            combo.setToolTip(audio or "Choose an audio source for this folder")
+        unassigned = self._unassigned_audio()
+        self.map_audio_btn.setText(f"Map Unassigned Audio ({len(unassigned)})...")
+        self.map_audio_btn.setVisible(bool(unassigned))
+        self.map_audio_btn.setEnabled(bool(self._queue_items()))
+
+    # ---------- Removing rows ----------
 
     def _remove_item(self, item):
         if self.is_rendering():
@@ -628,6 +1127,8 @@ class FFmpegGUI(QWidget):
         idx = self.input_tree.indexOfTopLevelItem(item)
         if idx != -1:
             self.input_tree.takeTopLevelItem(idx)
+            # The row's audio stays available for other rows
+            self._refresh_audio_widgets()
             self.update_all_previews()
 
     def remove_selected(self):
@@ -638,6 +1139,8 @@ class FFmpegGUI(QWidget):
         if self.is_rendering():
             return
         self.input_tree.clear()
+        self.audio_sources.clear()
+        self._refresh_audio_widgets()
         self.status_label.setText("")
         self.progress_bar.setValue(0)
 
@@ -655,6 +1158,25 @@ class FFmpegGUI(QWidget):
             spin.setValue(int(take[2:]))
             spin.blockSignals(False)
 
+    def _set_version(self, item, version):
+        """ Pin a row's final version, or None to go back to automatic """
+        item.setData(COL_VERSION, Qt.ItemDataRole.UserRole, version)
+        self.update_all_previews()
+
+    def _show_version(self, item, name):
+        """ Show the version used in the output name without it counting as a manual change """
+        widget = self.input_tree.itemWidget(item, COL_VERSION)
+        manual = item.data(COL_VERSION, Qt.ItemDataRole.UserRole)
+        version = manual or int(re.search(r".*_Final_v(\d+)", name).group(1))
+        if widget.spin.value() != version:
+            widget.spin.blockSignals(True)
+            widget.spin.setValue(version)
+            widget.spin.blockSignals(False)
+        widget.auto_btn.setVisible(manual is not None)
+        widget.spin.setToolTip("Version set manually" if manual else
+                               "Automatic: one higher than the latest version in the output folder. "
+                               "Change it to set your own.")
+
     def _current_preset(self):
         return PRESETS_BY_KEY[self.preset_combo.currentData()]
 
@@ -666,7 +1188,8 @@ class FFmpegGUI(QWidget):
         prefix, suffix = self._name_affixes()
         if self.final_check.isChecked():
             # The prefix is part of the versioned name; the suffix doesn't affect numbering
-            version = next_final_version(prefix + base_name, taken_names)
+            version = (item.data(COL_VERSION, Qt.ItemDataRole.UserRole)
+                       or next_final_version(prefix + base_name, taken_names))
             return f"{prefix}{base_name}_Final_v{version}{suffix}.{ext}"
         take_number = item.data(COL_TAKE, Qt.ItemDataRole.UserRole) or "tk01"
         task_code = self.task_input.text().strip() or "TASK"
@@ -684,12 +1207,14 @@ class FFmpegGUI(QWidget):
             taken = os.listdir(output_dir) if output_dir and os.path.isdir(output_dir) else []
         except OSError:
             taken = []
-        names = []
-        for item in items:
-            name = self._output_name_for(item, taken)
+        names = [None] * len(items)
+        # Manual versions first, so automatic rows with the same folder name number around them
+        order = sorted(range(len(items)),
+                       key=lambda i: items[i].data(COL_VERSION, Qt.ItemDataRole.UserRole) is None)
+        for i in order:
+            names[i] = self._output_name_for(items[i], taken)
             # Later rows with the same folder name get the next version / are flagged as clashes
-            taken.append(name)
-            names.append(name)
+            taken.append(names[i])
         return names
 
     def _queue_items(self):
@@ -701,14 +1226,22 @@ class FFmpegGUI(QWidget):
         counts = {}
         for name in names:
             counts[name.lower()] = counts.get(name.lower(), 0) + 1
+        final = self.final_check.isChecked()
+        output_dir = self.output_path.text().strip()
         self.input_tree.blockSignals(True)
         for item, name in zip(items, names):
             item.setText(COL_OUTPUT, name)
+            if final:
+                self._show_version(item, name)
             if counts[name.lower()] > 1:
                 item.setForeground(COL_OUTPUT, QColor("red"))
                 item.setToolTip(COL_OUTPUT, "Another row in the queue has the same output name")
+            elif final and output_dir and os.path.exists(os.path.join(output_dir, name)):
+                # Only possible with a manual version
+                item.setForeground(COL_OUTPUT, QColor("darkorange"))
+                item.setToolTip(COL_OUTPUT, "This version already exists and will be overwritten")
             else:
-                item.setForeground(COL_OUTPUT, QColor())
+                item.setForeground(COL_OUTPUT, QBrush())  # theme default
                 item.setToolTip(COL_OUTPUT, "")
         self.input_tree.blockSignals(False)
         self._update_naming_hint()
@@ -719,7 +1252,7 @@ class FFmpegGUI(QWidget):
         if self.final_check.isChecked():
             self.naming_hint.setText(
                 f"Files will be named  {prefix}FolderName_Final_vN{suffix}.{ext}  — N is one higher than the "
-                f"latest version already in the output folder.")
+                f"latest version already in the output folder, or the number you set in the Version column.")
         else:
             task = self.task_input.text().strip() or "TASK"
             self.naming_hint.setText(f"Files will be named  {prefix}FolderName_tkXX_{task}{suffix}.{ext}")
@@ -727,6 +1260,7 @@ class FFmpegGUI(QWidget):
     def _on_final_toggled(self, checked):
         self.task_input.setEnabled(not checked)
         self.input_tree.setColumnHidden(COL_TAKE, checked)
+        self.input_tree.setColumnHidden(COL_VERSION, not checked)
         self.update_all_previews()
 
     def _on_preset_changed(self, *_):
@@ -757,7 +1291,7 @@ class FFmpegGUI(QWidget):
 
     def _set_status(self, item, text, color=None):
         item.setText(COL_STATUS, text)
-        item.setForeground(COL_STATUS, QColor(color) if color else QColor())
+        item.setForeground(COL_STATUS, QBrush(QColor(color)) if color else QBrush())
 
     def _reset_status(self, item):
         item.setIcon(COL_FOLDER, QIcon())
@@ -813,7 +1347,8 @@ class FFmpegGUI(QWidget):
         return self.process is not None
 
     def _set_controls_enabled(self, enabled):
-        for widget in (self.run_btn, self.add_folder_btn, self.clear_queue_btn, self.task_input,
+        for widget in (self.run_btn, self.add_folder_btn, self.add_audio_btn, self.map_audio_btn,
+                       self.clear_queue_btn, self.task_input,
                        self.prefix_input, self.suffix_input,
                        self.final_check, self.output_path, self.output_btn, self.preset_combo,
                        self.fps_input, self.hwaccel_combo):
@@ -822,6 +1357,7 @@ class FFmpegGUI(QWidget):
             # Restore the state-dependent enables
             self._on_preset_changed()
             self._on_final_toggled(self.final_check.isChecked())
+            self._refresh_audio_widgets()
         self.cancel_btn.setEnabled(not enabled)
         self._set_row_widgets_enabled(enabled)
 
@@ -864,7 +1400,7 @@ class FFmpegGUI(QWidget):
         if clashes:
             QMessageBox.critical(
                 self, "Error",
-                "These output names are used by more than one row; change a take number:\n\n" + "\n".join(clashes))
+                "These output names are used by more than one row; change a take or version number:\n\n" + "\n".join(clashes))
             return
 
         warnings = []
@@ -879,6 +1415,10 @@ class FFmpegGUI(QWidget):
         existing = [n for n in names if os.path.exists(os.path.join(output_dir, n))]
         if existing:
             warnings.append("These files already exist and will be overwritten:\n" + "\n".join(existing))
+        unassigned = self._unassigned_audio()
+        if unassigned:
+            warnings.append("These audio sources aren't used by any row:\n"
+                            + "\n".join(os.path.basename(audio) for audio in unassigned))
         if warnings:
             answer = QMessageBox.question(
                 self, "Continue?", "\n\n".join(warnings) + "\n\nContinue anyway?",
